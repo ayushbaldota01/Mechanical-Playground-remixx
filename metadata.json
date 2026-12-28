@@ -1,0 +1,10 @@
+{
+  "name": "Remix Mechanical Playground",
+  "description": "A physics-first mechanical engineering workspace with an editable project map and a Lead Engineer conversation powered by a single portable project file.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
