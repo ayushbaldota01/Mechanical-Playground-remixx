@@ -371,12 +371,41 @@ export type DecisionBlockerCode =
   | 'reviewer_malformed'
   | 'reviewer_incomplete'
   | 'safety_assessment_pending'
+  | 'safety_assessment_failed'
+  | 'safety_assessment_incomplete'
+  | 'safety_unresolved_critical'
+  | 'safety_resolution_unsubstantiated'
   | 'domain_unsupported'
   | 'designos_handoff_pending';
 
+export type SafetyExecutionStatus =
+  | 'not_triggered'
+  | 'pending'
+  | 'skipped'
+  | 'failed'
+  | 'malformed'
+  | 'incomplete'
+  | 'completed';
+
+export type SafetyAssessmentOutcome =
+  | 'not_triggered'
+  | 'pending'
+  | 'skipped'
+  | 'failed'
+  | 'malformed'
+  | 'incomplete'
+  | 'valid_clear'
+  | 'valid_high_risk';
+
 export interface Phase2DecisionBlocker {
   code: DecisionBlockerCode;
-  source: 'mathjs' | 'chief_reviewer' | 'calculation_auditor' | 'domain_router' | 'system';
+  source:
+    | 'mathjs'
+    | 'controls_safety'
+    | 'chief_reviewer'
+    | 'calculation_auditor'
+    | 'domain_router'
+    | 'system';
   refId?: string;
   reason: string;
 }
@@ -402,7 +431,20 @@ export interface Phase2DecisionGateRecord {
     triggered: boolean;
     assessmentRequired: boolean;
     assessmentCompleted: boolean;
-    status: 'not_triggered' | 'pending_assessment' | 'completed_pass' | 'completed_critical';
+    executionStatus?: SafetyExecutionStatus;
+    assessmentOutcome?: SafetyAssessmentOutcome;
+    highRiskCount?: number;
+    requiredDataCount?: number;
+    evidenceFingerprint?: string;
+    priorUnresolvedRiskCount?: number;
+    resolutionStatus?: 'none' | 'retained_unresolved' | 'cleared_with_evidence';
+    status:
+      | 'not_triggered'
+      | 'pending_assessment'
+      | 'assessment_failed'
+      | 'assessment_incomplete'
+      | 'completed_pass'
+      | 'completed_critical';
   };
   decidedAt: string;
 }

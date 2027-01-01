@@ -111,7 +111,16 @@ export function categorizeError(err: unknown): LlmErrorCategory {
     return 'rate_limit_429';
   }
   if (statusCode === 400) return 'bad_request_400';
-  if (/timeout|aborted|ETIMEDOUT/i.test(rawMessage)) return 'timeout';
+  if (
+    statusCode === 504 ||
+    statusCode === 499 ||
+    errorObj.name === 'LlmTimeoutError' ||
+    errorObj.name === 'LlmAbortError' ||
+    errorObj.name === 'AbortError' ||
+    /timeout|aborted|ETIMEDOUT/i.test(rawMessage)
+  ) {
+    return 'timeout';
+  }
   if (/empty response/i.test(rawMessage)) return 'empty_response';
   if (/could not be parsed as JSON|JSON/i.test(rawMessage)) return 'parse_error';
   if (statusCode >= 500 && statusCode < 600) return 'server_5xx';
@@ -160,35 +169,179 @@ export function extractUsageTokens(usage: unknown): {
   };
 }
 
+export const DEFAULT_LLM_CALL_TIMEOUT_MS = 120_000;
+
+export function resolveDefaultLlmTimeoutMs(): number {
+  const raw = process.env.LLM_CALL_TIMEOUT_MS;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_LLM_CALL_TIMEOUT_MS;
+}
+
+export interface LlmCodedError extends Error {
+  status: number;
+  code: 'LLM_TIMEOUT' | 'LLM_ABORTED';
+}
+
+function createLlmTimeoutError(timeoutMs: number): LlmCodedError {
+  const err = new Error(`Gemini request timed out after ${timeoutMs} ms.`) as LlmCodedError;
+  err.name = 'LlmTimeoutError';
+  err.status = 504;
+  err.code = 'LLM_TIMEOUT';
+  return err;
+}
+
+function createLlmAbortError(reason?: unknown): LlmCodedError {
+  const detail =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === 'string' && reason.trim()
+        ? reason.trim()
+        : 'Gemini request was aborted by caller.';
+  const err = new Error(detail) as LlmCodedError;
+  err.name = 'LlmAbortError';
+  err.status = 499;
+  err.code = 'LLM_ABORTED';
+  return err;
+}
+
+function isNonRetryableTimeoutOrAbort(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as Record<string, unknown>;
+  return (
+    e.status === 504 ||
+    e.status === 499 ||
+    e.code === 'LLM_TIMEOUT' ||
+    e.code === 'LLM_ABORTED' ||
+    e.name === 'LlmTimeoutError' ||
+    e.name === 'LlmAbortError' ||
+    e.name === 'AbortError'
+  );
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(createLlmAbortError(signal.reason));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createLlmAbortError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function callHeliumJson(params: {
   systemInstruction: string;
   input: string;
   schema: Record<string, unknown>;
   thinkingLevel?: LlmThinkingLevel;
+  timeoutMs?: number;
+  signal?: AbortSignal;
   telemetryMeta?: { role?: string; endpoint?: string };
   onTelemetry?: (record: CallTelemetryRecord) => void;
 }): Promise<Record<string, unknown>> {
   const maxAttempts = 2;
   const thinkingLevel = params.thinkingLevel ?? 'medium';
+  const effectiveTimeoutMs =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.floor(params.timeoutMs)
+      : resolveDefaultLlmTimeoutMs();
   let lastErr: unknown = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const startMs = performance.now();
-    try {
-      const interaction = await ai.interactions.create({
+    if (params.signal?.aborted) {
+      const abortErr = createLlmAbortError(params.signal.reason);
+      const record: CallTelemetryRecord = {
+        event: 'llm_call',
         model: DEFAULT_MODEL,
-        system_instruction: params.systemInstruction,
-        input: params.input,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: params.schema,
+        role: params.telemetryMeta?.role,
+        endpoint: params.telemetryMeta?.endpoint,
+        thinkingLevel,
+        attempt,
+        maxAttempts,
+        durationMs: performance.now() - startMs,
+        status: abortErr.status,
+        ok: false,
+        errorCategory: 'timeout',
+      };
+      emitRedactedTelemetry(record);
+      params.onTelemetry?.(record);
+      throw abortErr;
+    }
+
+    const attemptController = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onExternalAbort: (() => void) | undefined;
+    let rejectRace: ((err: unknown) => void) | undefined;
+    let settled = false;
+
+    const abortRace = new Promise<never>((_resolve, reject) => {
+      rejectRace = reject;
+    });
+
+    if (params.signal) {
+      onExternalAbort = () => {
+        const abortErr = createLlmAbortError(params.signal?.reason);
+        if (!attemptController.signal.aborted) {
+          attemptController.abort(abortErr);
+        }
+        if (!settled) {
+          settled = true;
+          rejectRace?.(abortErr);
+        }
+      };
+      params.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      const timeoutErr = createLlmTimeoutError(effectiveTimeoutMs);
+      if (!attemptController.signal.aborted) {
+        attemptController.abort(timeoutErr);
+      }
+      if (!settled) {
+        settled = true;
+        rejectRace?.(timeoutErr);
+      }
+    }, effectiveTimeoutMs);
+
+    try {
+      const requestPromise = ai.interactions.create(
+        {
+          model: DEFAULT_MODEL,
+          system_instruction: params.systemInstruction,
+          input: params.input,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: params.schema,
+          },
+          generation_config: {
+            thinking_level: thinkingLevel,
+          },
+          store: false,
         },
-        generation_config: {
-          thinking_level: thinkingLevel,
-        },
-        store: false,
-      });
+        {
+          timeout_ms: effectiveTimeoutMs,
+          signal: attemptController.signal,
+        }
+      );
+      requestPromise.catch(() => {});
+      const interaction = await Promise.race([requestPromise, abortRace]);
+      settled = true;
       const parsed = safeParseJson<Record<string, unknown>>(interaction.output_text);
       const usage = extractUsageTokens((interaction as unknown as Record<string, unknown>).usage);
       const record: CallTelemetryRecord = {
@@ -208,6 +361,7 @@ export async function callHeliumJson(params: {
       params.onTelemetry?.(record);
       return parsed;
     } catch (err) {
+      settled = true;
       lastErr = err;
       const details = extractErrorDetails(err);
       const record: CallTelemetryRecord = {
@@ -225,10 +379,29 @@ export async function callHeliumJson(params: {
       };
       emitRedactedTelemetry(record);
       params.onTelemetry?.(record);
-      // Fail fast on auth, bad request, and quota/rate-limit (do not burn quota retrying 429)
-      if (details.status === 400 || details.status === 403 || details.status === 429) break;
+      // Fail fast on auth, bad request, quota/rate-limit, timeout, and caller abort
+      if (
+        details.status === 400 ||
+        details.status === 403 ||
+        details.status === 429 ||
+        isNonRetryableTimeoutOrAbort(err)
+      ) {
+        break;
+      }
       if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 500 * attempt));
+        try {
+          await waitWithSignal(500 * attempt, params.signal);
+        } catch (waitAbortErr) {
+          lastErr = waitAbortErr;
+          break;
+        }
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (params.signal && onExternalAbort) {
+        params.signal.removeEventListener('abort', onExternalAbort);
       }
     }
   }

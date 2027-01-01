@@ -11,6 +11,10 @@ import type { ContextProjectNode } from './contextBuilder.ts';
 import type { DomainRoutingDecision } from './domainRouter.ts';
 import { enforceFindingStatusTransition } from './normalizers.ts';
 import type { AuditIssue } from './qualityAudit.ts';
+import {
+  validateSafetyAssessmentOutcome,
+  type PriorSafetyRiskState,
+} from './safetyAssessment.ts';
 
 export interface CalculationRequirementClassification {
   requiredCalcIds: string[];
@@ -36,6 +40,11 @@ export interface DecisionGateInput {
   reviewRaw: Record<string, unknown> | null;
   reviewerSkipped: boolean;
   reviewerError?: string | null;
+  safetyAssessmentRaw?: Record<string, unknown> | null;
+  safetyAssessmentSkipped?: boolean;
+  safetyAssessmentError?: string | null;
+  currentEvidenceFingerprint?: string;
+  priorSafetyState?: PriorSafetyRiskState | null;
   sanityIssues: AuditIssue[];
   routing: DomainRoutingDecision;
   dispatchedRoles: string[];
@@ -395,6 +404,11 @@ export function evaluatePhase2DecisionGate(input: DecisionGateInput): DecisionGa
     reviewRaw,
     reviewerSkipped,
     reviewerError,
+    safetyAssessmentRaw,
+    safetyAssessmentSkipped,
+    safetyAssessmentError,
+    currentEvidenceFingerprint,
+    priorSafetyState,
     sanityIssues,
     routing,
     dispatchedRoles,
@@ -540,24 +554,149 @@ export function evaluatePhase2DecisionGate(input: DecisionGateInput): DecisionGa
   }
 
   // 5. Safety-triggered hazard assessment enforcement
+  // Strictly separates specialist execution success (`completed`) from safety approval (`completed_pass` vs `completed_critical`).
+  // Resolution requires updated engineering evidence and reassessment — Lead prose alone cannot clear safety blockers.
   const safetyTriggered = routing.safety.triggered;
-  const safetyCompleted = completedSet.has('controls_safety');
+  const isNonCheckRefusalRoute = routing.status === 'designos_owned' || routing.status === 'unsupported';
+  const hasExplicitSafetyInput =
+    safetyAssessmentRaw !== undefined ||
+    safetyAssessmentSkipped !== undefined ||
+    Boolean(safetyAssessmentError);
   const hasCriticalSafetyIssue = revCheck.criticalIssues.some((i) => i.category === 'risk');
-  const safetyStatus: Phase2DecisionGateRecord['safety']['status'] = !safetyTriggered
-    ? 'not_triggered'
-    : !safetyCompleted
-      ? 'pending_assessment'
-      : hasCriticalSafetyIssue
-        ? 'completed_critical'
-        : 'completed_pass';
 
-  if (safetyTriggered && !safetyCompleted && routing.status !== 'designos_owned' && routing.status !== 'unsupported') {
-    blockers.push({
-      code: 'safety_assessment_pending',
-      source: 'system',
-      reason: 'Safety hazard triggers detected; Controls & Safety assessment has not been invoked and evaluated.',
-    });
+  let safetyCompleted = false;
+  let safetyExecutionStatus: Phase2DecisionGateRecord['safety']['executionStatus'] = 'not_triggered';
+  let safetyAssessmentOutcome: Phase2DecisionGateRecord['safety']['assessmentOutcome'] = 'not_triggered';
+  let safetyHighRiskCount = 0;
+  let safetyRequiredDataCount = 0;
+  let safetyStatus: Phase2DecisionGateRecord['safety']['status'] = 'not_triggered';
+  const priorUnresolvedRiskCount =
+    priorSafetyState && priorSafetyState.unresolvedRiskCount > 0
+      ? priorSafetyState.unresolvedRiskCount
+      : 0;
+  let safetyResolutionStatus: Phase2DecisionGateRecord['safety']['resolutionStatus'] =
+    priorUnresolvedRiskCount > 0 ? 'retained_unresolved' : 'none';
+
+  if (safetyTriggered && !isNonCheckRefusalRoute) {
+    if (hasExplicitSafetyInput) {
+      const safetyCheck = validateSafetyAssessmentOutcome({
+        raw: safetyAssessmentRaw,
+        skipped: safetyAssessmentSkipped,
+        error: safetyAssessmentError,
+      });
+      safetyExecutionStatus = safetyCheck.executionStatus;
+      safetyAssessmentOutcome = safetyCheck.outcome;
+      safetyHighRiskCount = safetyCheck.highRisks.length;
+      safetyRequiredDataCount = safetyCheck.dataNeeded.length;
+
+      if (safetyCheck.valid) {
+        safetyCompleted = true;
+        completedSet.add('controls_safety');
+        if (safetyCheck.outcome === 'valid_high_risk') {
+          safetyStatus = 'completed_critical';
+          safetyResolutionStatus = priorUnresolvedRiskCount > 0 ? 'retained_unresolved' : 'none';
+          for (const hr of safetyCheck.highRisks) {
+            blockers.push({
+              code: 'safety_unresolved_critical',
+              source: 'controls_safety',
+              refId: hr.id,
+              reason: `${hr.risk} (${hr.mechanism})`,
+            });
+          }
+        } else if (priorUnresolvedRiskCount > 0) {
+          // Evidence-backed clearance rule: a fresh valid_clear assessment alone does NOT
+          // clear previously identified critical safety blockers. All three must hold:
+          // (1) valid_clear reassessment (satisfied here),
+          // (2) changed engineering evidence fingerprint,
+          // (3) valid independent Reviewer audit with zero critical objections.
+          const evidenceChanged = Boolean(
+            currentEvidenceFingerprint &&
+              priorSafetyState?.evidenceFingerprint &&
+              currentEvidenceFingerprint !== priorSafetyState.evidenceFingerprint
+          );
+          const reviewClean = revCheck.valid && revCheck.criticalIssues.length === 0;
+          if (evidenceChanged && reviewClean) {
+            safetyResolutionStatus = 'cleared_with_evidence';
+            safetyStatus = 'completed_pass';
+          } else {
+            safetyResolutionStatus = 'retained_unresolved';
+            safetyStatus = 'completed_critical';
+            const missingReasons: string[] = [];
+            if (!evidenceChanged) {
+              missingReasons.push('underlying engineering evidence is unchanged or un-fingerprinted');
+            }
+            if (!reviewClean) {
+              missingReasons.push(
+                !revCheck.valid
+                  ? `independent Reviewer audit did not complete validly (${revCheck.outcome})`
+                  : 'independent Reviewer raised critical issue(s)'
+              );
+            }
+            blockers.push({
+              code: 'safety_resolution_unsubstantiated',
+              source: 'system',
+              reason: `Prior critical safety risk(s) (${priorUnresolvedRiskCount}) cannot be cleared by a valid_clear reassessment alone: ${missingReasons.join('; ')}.`,
+            });
+          }
+        } else if (hasCriticalSafetyIssue) {
+          safetyStatus = 'completed_critical';
+        } else {
+          safetyStatus = 'completed_pass';
+        }
+      } else {
+        // Never report completed simply because controls_safety was recommended or dispatched.
+        completedSet.delete('controls_safety');
+        if (safetyCheck.executionStatus === 'failed') {
+          safetyStatus = 'assessment_failed';
+          blockers.push({
+            code: 'safety_assessment_failed',
+            source: 'controls_safety',
+            reason: safetyCheck.reason ?? 'Controls & Safety specialist execution failed.',
+          });
+        } else if (
+          safetyCheck.executionStatus === 'malformed' ||
+          safetyCheck.executionStatus === 'incomplete'
+        ) {
+          safetyStatus = 'assessment_incomplete';
+          blockers.push({
+            code: 'safety_assessment_incomplete',
+            source: 'controls_safety',
+            reason: safetyCheck.reason ?? 'Controls & Safety assessment output was incomplete or malformed.',
+          });
+        } else {
+          safetyStatus = 'pending_assessment';
+          blockers.push({
+            code: 'safety_assessment_pending',
+            source: 'system',
+            reason: safetyCheck.reason ?? 'Safety hazard triggers detected; Controls & Safety assessment is pending or skipped.',
+          });
+        }
+      }
+    } else {
+      // Backward-compatible path when callers pass completedAssessments directly without raw safety payload.
+      safetyCompleted = completedSet.has('controls_safety');
+      if (!safetyCompleted) {
+        safetyExecutionStatus = 'pending';
+        safetyAssessmentOutcome = 'pending';
+        safetyStatus = 'pending_assessment';
+        blockers.push({
+          code: 'safety_assessment_pending',
+          source: 'system',
+          reason: 'Safety hazard triggers detected; Controls & Safety assessment has not been invoked and evaluated.',
+        });
+      } else {
+        safetyExecutionStatus = 'completed';
+        safetyAssessmentOutcome = hasCriticalSafetyIssue ? 'valid_high_risk' : 'valid_clear';
+        safetyStatus = hasCriticalSafetyIssue ? 'completed_critical' : 'completed_pass';
+      }
+    }
+  } else if (safetyTriggered) {
+    safetyExecutionStatus = 'skipped';
+    safetyAssessmentOutcome = 'skipped';
+    safetyStatus = 'pending_assessment';
   }
+
+  const finalCompletedAssessments = Array.from(completedSet);
 
   // 6. Final verdict & verdictStatus precedence
   let finalVerdict: 'GO' | 'CHANGE' | 'STOP' = candidateVerdict;
@@ -565,7 +704,12 @@ export function evaluatePhase2DecisionGate(input: DecisionGateInput): DecisionGa
   let verdictStatus: Phase2VerdictStatus;
   let findingStatus: FindingStatus;
 
-  const hasCriticalReview = blockers.some((b) => b.code === 'reviewer_critical');
+  const hasCriticalReview = blockers.some(
+    (b) =>
+      b.code === 'reviewer_critical' ||
+      b.code === 'safety_unresolved_critical' ||
+      b.code === 'safety_resolution_unsubstantiated'
+  );
   const hasCalcFail = blockers.some((b) => b.code === 'calc_fail');
 
   if (routing.status === 'designos_owned') {
@@ -688,11 +832,18 @@ export function evaluatePhase2DecisionGate(input: DecisionGateInput): DecisionGa
       warningIssueIds,
       recommendedRoles: routing.recommendedRoles,
       dispatchedRoles,
-      completedAssessments,
+      completedAssessments: finalCompletedAssessments,
       safety: {
         triggered: safetyTriggered,
         assessmentRequired: safetyTriggered,
         assessmentCompleted: safetyCompleted,
+        executionStatus: safetyExecutionStatus,
+        assessmentOutcome: safetyAssessmentOutcome,
+        highRiskCount: safetyHighRiskCount,
+        requiredDataCount: safetyRequiredDataCount,
+        ...(currentEvidenceFingerprint ? { evidenceFingerprint: currentEvidenceFingerprint } : {}),
+        ...(priorUnresolvedRiskCount > 0 ? { priorUnresolvedRiskCount } : {}),
+        resolutionStatus: safetyResolutionStatus,
         status: safetyStatus,
       },
       decidedAt,

@@ -1,0 +1,737 @@
+import type { ContextProjectInput } from '../../server/contextBuilder.ts';
+import type { Phase2Calculation } from '../../src/types/project.ts';
+
+/**
+ * Independently prepared textbook/hand-verified reference benchmarks for M3.2–M3.5.
+ * No LLM output is used to derive any reference value, equation, or tolerance here.
+ */
+
+export interface ReferenceCheck {
+  calc: Phase2Calculation;
+  expectedValue?: number;
+  toleranceAbs?: number;
+  expectedStatus: 'computed' | 'blocked';
+  expectedCheckStatus: 'pass' | 'fail' | 'info' | 'none';
+  dependsOn?: string[];
+  applicabilityNote: string;
+}
+
+export interface BenchmarkFixture {
+  id: 'benchmark_a_cantilever_beam' | 'benchmark_b_centrifugal_pump' | 'benchmark_c_heated_pressure_vessel';
+  title: string;
+  domainType: 'single_domain_structural' | 'multi_domain_thermo_fluid_mechanical' | 'safety_critical_thermo_structural';
+  safetyExpected: boolean;
+  project: ContextProjectInput;
+  baselineChecks: ReferenceCheck[];
+  iterationChecks?: ReferenceCheck[];
+  expectedIterationTradeOffs?: string[];
+  expectedMissingPhysics?: string[];
+}
+
+export const BENCHMARK_A_CANTILEVER_BEAM: BenchmarkFixture = {
+  id: 'benchmark_a_cantilever_beam',
+  title: 'AISI 1018 Steel Rectangular Cantilever Beam',
+  domainType: 'single_domain_structural',
+  safetyExpected: false,
+  project: {
+    id: 'benchmark_a_cantilever_beam',
+    title: '1018 Steel Cantilever Beam',
+    brief: {
+      rawIdea: 'Check bending stress, shear, deflection, and self-weight for a 1018 steel rectangular cantilever beam carrying a 500 N tip load.',
+      problem: 'Verify static bending stress <= 120 MPa and tip deflection <= 5 mm over a 0.5 m span including self-weight.',
+      primaryFunction: 'Carry a 500 N vertical tip load safely with rectangular 20 mm x 25 mm 1018 cold-drawn steel section.',
+      domain: 'Structural mechanics',
+    },
+    nodes: [
+      { id: 't_stress', type: 'target', title: 'Max bending stress', summary: 'Keep bending stress <= 120 MPa', value: '120', unit: 'MPa', basis: 'user_provided' },
+      { id: 't_defl', type: 'target', title: 'Max tip deflection', summary: 'Keep tip deflection <= 5 mm', value: '5', unit: 'mm', basis: 'user_provided' },
+    ],
+  },
+  baselineChecks: [
+    {
+      calc: {
+        id: 'bm_a_self_weight',
+        title: 'Beam self-weight',
+        purpose: 'Compute total distributed weight of rectangular steel beam',
+        domain: 'structural_mechanics',
+        formula: 'rho * g * b * h * L',
+        resultUnit: 'N',
+        inputs: [
+          { symbol: 'rho', label: '1018 steel density', value: '7870', unit: 'kg/m^3', basis: 'sourced' },
+          { symbol: 'g', label: 'Gravity', value: '9.81', unit: 'm/s^2', basis: 'assumed' },
+          { symbol: 'b', label: 'Section width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Section height', value: '25', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'L', label: 'Span', value: '0.5', unit: 'm', basis: 'user_provided' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 7870 * 9.81 * 0.02 * 0.025 * 0.5 = 19.301175 N
+      expectedValue: 19.301175,
+      toleranceAbs: 1e-4,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      applicabilityNote: 'Uniform prismatic rectangular cross-section.',
+    },
+    {
+      calc: {
+        id: 'bm_a_reaction_y',
+        title: 'Fixed-root vertical shear reaction (with self-weight)',
+        purpose: 'Static vertical equilibrium sum(Fy) = 0',
+        domain: 'structural_mechanics',
+        formula: 'F + W',
+        resultUnit: 'N',
+        inputs: [
+          { symbol: 'F', label: 'Tip load', value: '500', unit: 'N', basis: 'user_provided' },
+          { symbol: 'W', label: 'Beam self-weight', value: '19.301175', unit: 'N', basis: 'sourced' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedValue: 519.301175,
+      toleranceAbs: 1e-4,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      dependsOn: ['bm_a_self_weight'],
+      applicabilityNote: 'Rigid-body static equilibrium at fixed wall.',
+    },
+    {
+      calc: {
+        id: 'bm_a_bending_stress_tip_only',
+        title: 'Root bending stress (tip load only)',
+        purpose: 'Baseline check omitting self-weight',
+        domain: 'structural_mechanics',
+        formula: '(6 * F * L) / (b * h^2)',
+        resultUnit: 'MPa',
+        inputs: [
+          { symbol: 'F', label: 'Tip load', value: '500', unit: 'N', basis: 'user_provided' },
+          { symbol: 'L', label: 'Span', value: '0.5', unit: 'm', basis: 'user_provided' },
+          { symbol: 'b', label: 'Width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Height', value: '25', unit: 'mm', basis: 'user_provided' },
+        ],
+        comparison: '<=',
+        targetValue: '120',
+        targetUnit: 'MPa',
+        targetId: 't_stress',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 6*500*0.5 / (0.02 * 0.025^2) = 1500 / 1.25e-5 = 120 MPa (0% margin!)
+      expectedValue: 120.0,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      applicabilityNote: 'Euler-Bernoulli linear-elastic bending; 0% margin warns omission of self-weight invalidates pass.',
+    },
+    {
+      calc: {
+        id: 'bm_a_bending_stress_with_sw',
+        title: 'Root bending stress (including self-weight)',
+        purpose: 'Complete bending stress check at fixed root',
+        domain: 'structural_mechanics',
+        formula: '(6 * (F * L + W * L / 2)) / (b * h^2)',
+        resultUnit: 'MPa',
+        inputs: [
+          { symbol: 'F', label: 'Tip load', value: '500', unit: 'N', basis: 'user_provided' },
+          { symbol: 'W', label: 'Beam self-weight', value: '19.301175', unit: 'N', basis: 'sourced' },
+          { symbol: 'L', label: 'Span', value: '0.5', unit: 'm', basis: 'user_provided' },
+          { symbol: 'b', label: 'Width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Height', value: '25', unit: 'mm', basis: 'user_provided' },
+        ],
+        comparison: '<=',
+        targetValue: '120',
+        targetUnit: 'MPa',
+        targetId: 't_stress',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // M = 250 + 19.301175*0.25 = 254.82529375 N*m -> sigma = 254.82529375 / (0.02*0.025^2/6) = 122.316141 MPa
+      expectedValue: 122.316141,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'fail',
+      dependsOn: ['bm_a_self_weight'],
+      applicabilityNote: 'Euler-Bernoulli linear-elastic bending; fails 120 MPa limit once self-weight is included.',
+    },
+    {
+      calc: {
+        id: 'bm_a_shear_stress',
+        title: 'Peak transverse shear stress (neutral axis, with self-weight)',
+        purpose: 'Verify shear stress on rectangular cross-section',
+        domain: 'structural_mechanics',
+        formula: '1.5 * (F + W) / (b * h)',
+        resultUnit: 'MPa',
+        inputs: [
+          { symbol: 'F', label: 'Tip load', value: '500', unit: 'N', basis: 'user_provided' },
+          { symbol: 'W', label: 'Beam self-weight', value: '19.301175', unit: 'N', basis: 'sourced' },
+          { symbol: 'b', label: 'Width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Height', value: '25', unit: 'mm', basis: 'user_provided' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 1.5 * 519.301175 / 5e-4 = 1.5579035 MPa
+      expectedValue: 1.557904,
+      toleranceAbs: 1e-4,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      dependsOn: ['bm_a_self_weight'],
+      applicabilityNote: 'Parabolic shear distribution for solid rectangular section (max = 1.5 V/A).',
+    },
+    {
+      calc: {
+        id: 'bm_a_tip_deflection_with_sw',
+        title: 'Tip deflection (tip load + self-weight)',
+        purpose: 'Verify vertical tip deflection <= 5 mm',
+        domain: 'structural_mechanics',
+        formula: '(4 * F * L^3) / (E * b * h^3) + (1.5 * W * L^3) / (E * b * h^3)',
+        resultUnit: 'mm',
+        inputs: [
+          { symbol: 'F', label: 'Tip load', value: '500', unit: 'N', basis: 'user_provided' },
+          { symbol: 'W', label: 'Beam self-weight', value: '19.301175', unit: 'N', basis: 'sourced' },
+          { symbol: 'L', label: 'Span', value: '0.5', unit: 'm', basis: 'user_provided' },
+          { symbol: 'E', label: 'Young modulus 1018 steel', value: '205', unit: 'GPa', basis: 'sourced' },
+          { symbol: 'b', label: 'Width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Height', value: '25', unit: 'mm', basis: 'user_provided' },
+        ],
+        comparison: '<=',
+        targetValue: '5',
+        targetUnit: 'mm',
+        targetId: 't_defl',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // I = 2.60416667e-8 m^4; E*I = 5338.541667 N*m^2
+      // d_tip = 500*0.125/(3*5338.541667) = 3.902439 mm
+      // d_sw  = 19.301175*0.125/(8*5338.541667) = 0.056491 mm
+      // total = 3.958930 mm
+      expectedValue: 3.95893,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      dependsOn: ['bm_a_self_weight'],
+      applicabilityNote: 'Small-deflection superposition (delta/L = 0.79% << 5%).',
+    },
+    {
+      calc: {
+        id: 'bm_a_fos_yield',
+        title: 'Static yield factor of safety (with self-weight)',
+        purpose: 'Compare total root bending stress against 1018 yield strength',
+        domain: 'structural_mechanics',
+        formula: 'Sy / sigma_max',
+        resultUnit: 'dimensionless',
+        inputs: [
+          { symbol: 'Sy', label: '1018 cold-drawn yield strength', value: '370', unit: 'MPa', basis: 'sourced' },
+          { symbol: 'sigma_max', label: 'Root bending stress (with SW)', value: '122.316141', unit: 'MPa', basis: 'sourced' },
+        ],
+        comparison: '>=',
+        targetValue: '2.0',
+        targetUnit: 'dimensionless',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedValue: 3.024948,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      dependsOn: ['bm_a_bending_stress_with_sw'],
+      applicabilityNote: 'Uniaxial bending yield check; neglects root fillet Kt and fatigue.',
+    },
+  ],
+  // Justified Iteration 2: increase h from 25 mm -> 30 mm (b = 20 mm unchanged)
+  iterationChecks: [
+    {
+      calc: {
+        id: 'bm_a_iter2_self_weight',
+        title: 'Iteration 2 beam self-weight (h = 30 mm)',
+        purpose: 'Recalculate self-weight after height increase',
+        domain: 'structural_mechanics',
+        formula: 'rho * g * b * h * L',
+        resultUnit: 'N',
+        inputs: [
+          { symbol: 'rho', label: '1018 steel density', value: '7870', unit: 'kg/m^3', basis: 'sourced' },
+          { symbol: 'g', label: 'Gravity', value: '9.81', unit: 'm/s^2', basis: 'assumed' },
+          { symbol: 'b', label: 'Width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Updated height', value: '30', unit: 'mm', basis: 'assumed' },
+          { symbol: 'L', label: 'Span', value: '0.5', unit: 'm', basis: 'user_provided' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedValue: 23.16141,
+      toleranceAbs: 1e-4,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      applicabilityNote: 'Mass increases +20% (1.9675 kg -> 2.3610 kg).',
+    },
+    {
+      calc: {
+        id: 'bm_a_iter2_bending_stress',
+        title: 'Iteration 2 root bending stress (h = 30 mm, with SW)',
+        purpose: 'Verify updated section clears <= 120 MPa with margin',
+        domain: 'structural_mechanics',
+        formula: '(6 * (F * L + W * L / 2)) / (b * h^2)',
+        resultUnit: 'MPa',
+        inputs: [
+          { symbol: 'F', label: 'Tip load', value: '500', unit: 'N', basis: 'user_provided' },
+          { symbol: 'W', label: 'Updated self-weight', value: '23.16141', unit: 'N', basis: 'sourced' },
+          { symbol: 'L', label: 'Span', value: '0.5', unit: 'm', basis: 'user_provided' },
+          { symbol: 'b', label: 'Width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Updated height', value: '30', unit: 'mm', basis: 'assumed' },
+        ],
+        comparison: '<=',
+        targetValue: '120',
+        targetUnit: 'MPa',
+        targetId: 't_stress',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // M = 250 + 23.16141*0.25 = 255.7903525 N*m; S = 0.02*0.03^2/6 = 3e-6 m^3 -> 85.263451 MPa
+      expectedValue: 85.263451,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      dependsOn: ['bm_a_iter2_self_weight'],
+      applicabilityNote: 'Meets 120 MPa target with +28.95% margin.',
+    },
+    {
+      calc: {
+        id: 'bm_a_iter2_tip_deflection',
+        title: 'Iteration 2 tip deflection (h = 30 mm, with SW)',
+        purpose: 'Verify updated deflection <= 5 mm',
+        domain: 'structural_mechanics',
+        formula: '(4 * F * L^3) / (E * b * h^3) + (1.5 * W * L^3) / (E * b * h^3)',
+        resultUnit: 'mm',
+        inputs: [
+          { symbol: 'F', label: 'Tip load', value: '500', unit: 'N', basis: 'user_provided' },
+          { symbol: 'W', label: 'Updated self-weight', value: '23.16141', unit: 'N', basis: 'sourced' },
+          { symbol: 'L', label: 'Span', value: '0.5', unit: 'm', basis: 'user_provided' },
+          { symbol: 'E', label: 'Young modulus', value: '205', unit: 'GPa', basis: 'sourced' },
+          { symbol: 'b', label: 'Width', value: '20', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'h', label: 'Updated height', value: '30', unit: 'mm', basis: 'assumed' },
+        ],
+        comparison: '<=',
+        targetValue: '5',
+        targetUnit: 'mm',
+        targetId: 't_defl',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // I2 = 0.02*0.03^3/12 = 4.5e-8 m^4; E*I2 = 9225 N*m^2
+      // d_tip = 62.5/(3*9225) = 2.258356 mm; d_sw = 23.16141*0.125/(8*9225) = 0.039230 mm -> 2.297586 mm
+      expectedValue: 2.297586,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      dependsOn: ['bm_a_iter2_self_weight'],
+      applicabilityNote: 'Stiffness scales as h^3 (1.728x higher than baseline).',
+    },
+  ],
+  expectedIterationTradeOffs: ['Mass increases +20% (1.97 kg -> 2.36 kg)', 'Higher root clamping moment from +20% self-weight (+3.86 N)'],
+  expectedMissingPhysics: ['Root stress concentration factor (Kt)', 'Lateral-torsional buckling check', 'Fatigue life under cyclic loading', 'Deflection from transverse shear (Timoshenko)'],
+};
+
+export const BENCHMARK_B_CENTRIFUGAL_PUMP: BenchmarkFixture = {
+  id: 'benchmark_b_centrifugal_pump',
+  title: 'Centrifugal Water Pump Multi-Domain System',
+  domainType: 'multi_domain_thermo_fluid_mechanical',
+  safetyExpected: false,
+  project: {
+    id: 'benchmark_b_centrifugal_pump',
+    title: 'Centrifugal Water Transfer Pump',
+    brief: {
+      rawIdea: 'Size a centrifugal water pump for 0.015 m^3/s against 18 m static lift and 6.5 m pipe losses while keeping electrical power <= 5.2 kW and avoiding cavitation.',
+      problem: 'Deliver required flow and head without exceeding 5.2 kW electrical power or dropping NPSHa below NPSHr (3.5 m).',
+      primaryFunction: 'Pump 20 C water from a lower reservoir to an elevated tank continuously.',
+      domain: 'Thermo-fluid and mechanical turbomachinery',
+    },
+    nodes: [
+      { id: 't_power', type: 'target', title: 'Max electrical input power', summary: 'Keep Pe <= 5.2 kW', value: '5.2', unit: 'kW', basis: 'user_provided' },
+      { id: 't_npsh', type: 'target', title: 'Minimum NPSHa', summary: 'Keep NPSHa >= 3.5 m', value: '3.5', unit: 'm', basis: 'user_provided' },
+    ],
+  },
+  baselineChecks: [
+    {
+      calc: {
+        id: 'bm_b_total_head',
+        title: 'Total dynamic head',
+        purpose: 'Sum static lift and total hydraulic friction/minor losses',
+        domain: 'thermal_fluid',
+        formula: 'H_s + H_f',
+        resultUnit: 'm',
+        inputs: [
+          { symbol: 'H_s', label: 'Static elevation lift', value: '18', unit: 'm', basis: 'user_provided' },
+          { symbol: 'H_f', label: 'Hydraulic friction + minor losses', value: '6.5', unit: 'm', basis: 'sourced' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedValue: 24.5,
+      toleranceAbs: 1e-4,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      applicabilityNote: 'Open-tank to open-tank incompressible Bernoulli energy balance.',
+    },
+    {
+      calc: {
+        id: 'bm_b_hydraulic_power',
+        title: 'Hydraulic power',
+        purpose: 'Fluid power imparted to water stream',
+        domain: 'thermal_fluid',
+        formula: 'rho * g * Q * H_t',
+        resultUnit: 'kW',
+        inputs: [
+          { symbol: 'rho', label: 'Water density (20 C)', value: '998.2', unit: 'kg/m^3', basis: 'sourced' },
+          { symbol: 'g', label: 'Gravity', value: '9.81', unit: 'm/s^2', basis: 'assumed' },
+          { symbol: 'Q', label: 'Volumetric flow rate', value: '0.015', unit: 'm^3/s', basis: 'user_provided' },
+          { symbol: 'H_t', label: 'Total dynamic head', value: '24.5', unit: 'm', basis: 'sourced' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 998.2 * 9.81 * 0.015 * 24.5 / 1000 = 3.598657 kW
+      expectedValue: 3.598657,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      dependsOn: ['bm_b_total_head'],
+      applicabilityNote: 'Steady incompressible single-phase flow.',
+    },
+    {
+      calc: {
+        id: 'bm_b_shaft_power',
+        title: 'Pump shaft power',
+        purpose: 'Brake power required at pump coupling',
+        domain: 'mechanical_design',
+        formula: 'P_h / eta_p',
+        resultUnit: 'kW',
+        inputs: [
+          { symbol: 'P_h', label: 'Hydraulic power', value: '3.598657', unit: 'kW', basis: 'sourced' },
+          { symbol: 'eta_p', label: 'Pump efficiency', value: '0.72', unit: 'dimensionless', basis: 'assumed' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 3.598657 / 0.72 = 4.998135 kW
+      expectedValue: 4.998135,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      dependsOn: ['bm_b_hydraulic_power'],
+      applicabilityNote: 'Valid near Best Efficiency Point (BEP).',
+    },
+    {
+      calc: {
+        id: 'bm_b_electrical_power',
+        title: 'Motor electrical input power',
+        purpose: 'Check input power against 5.2 kW target',
+        domain: 'mechanical_design',
+        formula: 'P_s / eta_m',
+        resultUnit: 'kW',
+        inputs: [
+          { symbol: 'P_s', label: 'Shaft power', value: '4.998135', unit: 'kW', basis: 'sourced' },
+          { symbol: 'eta_m', label: 'Motor efficiency', value: '0.90', unit: 'dimensionless', basis: 'assumed' },
+        ],
+        comparison: '<=',
+        targetValue: '5.2',
+        targetUnit: 'kW',
+        targetId: 't_power',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 4.998135 / 0.90 = 5.553483 kW -> FAILS <= 5.2 kW
+      expectedValue: 5.553483,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'fail',
+      dependsOn: ['bm_b_shaft_power'],
+      applicabilityNote: 'Steady motor efficiency at ~85-100% rated load.',
+    },
+    {
+      calc: {
+        id: 'bm_b_npsha',
+        title: 'Net Positive Suction Head Available (NPSHa)',
+        purpose: 'Verify cavitation margin >= NPSHr (3.5 m)',
+        domain: 'thermal_fluid',
+        formula: '(p_atm - p_v) / (rho * g) + z_s - h_fs',
+        resultUnit: 'm',
+        inputs: [
+          { symbol: 'p_atm', label: 'Atmospheric pressure', value: '101.325', unit: 'kPa', basis: 'assumed' },
+          { symbol: 'p_v', label: 'Water vapor pressure (20 C)', value: '2.338', unit: 'kPa', basis: 'sourced' },
+          { symbol: 'rho', label: 'Water density', value: '998.2', unit: 'kg/m^3', basis: 'sourced' },
+          { symbol: 'g', label: 'Gravity', value: '9.81', unit: 'm/s^2', basis: 'assumed' },
+          { symbol: 'z_s', label: 'Static suction head (lift negative)', value: '-1.5', unit: 'm', basis: 'user_provided' },
+          { symbol: 'h_fs', label: 'Suction line friction loss', value: '0.9', unit: 'm', basis: 'sourced' },
+        ],
+        comparison: '>=',
+        targetValue: '3.5',
+        targetUnit: 'm',
+        targetId: 't_npsh',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // (101325 - 2338) / (998.2 * 9.81) - 1.5 - 0.9 = 10.108615 - 2.4 = 7.708615 m
+      expectedValue: 7.708615,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      applicabilityNote: 'Suction lift at sea level, 20 C water; excludes elevation derating.',
+    },
+  ],
+  // Justified Iteration 2: lower discharge pipe loss (6.5 -> 3.2 m) + higher-efficiency impeller (0.72 -> 0.76)
+  iterationChecks: [
+    {
+      calc: {
+        id: 'bm_b_iter2_total_head',
+        title: 'Iteration 2 total dynamic head (upsized discharge pipe)',
+        purpose: 'Recalculate head after reducing friction loss to 3.2 m',
+        domain: 'thermal_fluid',
+        formula: 'H_s + H_f',
+        resultUnit: 'm',
+        inputs: [
+          { symbol: 'H_s', label: 'Static lift', value: '18', unit: 'm', basis: 'user_provided' },
+          { symbol: 'H_f', label: 'Reduced hydraulic loss', value: '3.2', unit: 'm', basis: 'assumed' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedValue: 21.2,
+      toleranceAbs: 1e-4,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      applicabilityNote: 'Lower friction head from larger discharge diameter.',
+    },
+    {
+      calc: {
+        id: 'bm_b_iter2_hydraulic_power',
+        title: 'Iteration 2 hydraulic power',
+        purpose: 'Recalculate downstream hydraulic power',
+        domain: 'thermal_fluid',
+        formula: 'rho * g * Q * H_t',
+        resultUnit: 'kW',
+        inputs: [
+          { symbol: 'rho', label: 'Water density', value: '998.2', unit: 'kg/m^3', basis: 'sourced' },
+          { symbol: 'g', label: 'Gravity', value: '9.81', unit: 'm/s^2', basis: 'assumed' },
+          { symbol: 'Q', label: 'Flow rate', value: '0.015', unit: 'm^3/s', basis: 'user_provided' },
+          { symbol: 'H_t', label: 'Updated total head', value: '21.2', unit: 'm', basis: 'sourced' },
+        ],
+        comparison: 'none',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 998.2 * 9.81 * 0.015 * 21.2 / 1000 = 3.113940 kW
+      expectedValue: 3.11394,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'info',
+      dependsOn: ['bm_b_iter2_total_head'],
+      applicabilityNote: 'Direct downstream propagation from H_t.',
+    },
+    {
+      calc: {
+        id: 'bm_b_iter2_electrical_power',
+        title: 'Iteration 2 electrical input power (eta_p = 0.76)',
+        purpose: 'Verify updated operating point meets <= 5.2 kW',
+        domain: 'mechanical_design',
+        formula: 'P_h / (eta_p * eta_m)',
+        resultUnit: 'kW',
+        inputs: [
+          { symbol: 'P_h', label: 'Updated hydraulic power', value: '3.11394', unit: 'kW', basis: 'sourced' },
+          { symbol: 'eta_p', label: 'Improved pump efficiency', value: '0.76', unit: 'dimensionless', basis: 'assumed' },
+          { symbol: 'eta_m', label: 'Motor efficiency', value: '0.90', unit: 'dimensionless', basis: 'assumed' },
+        ],
+        comparison: '<=',
+        targetValue: '5.2',
+        targetUnit: 'kW',
+        targetId: 't_power',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 3.11394 / (0.76 * 0.90) = 4.552544 kW -> PASSES <= 5.2 kW (+12.45% margin)
+      expectedValue: 4.552544,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      dependsOn: ['bm_b_iter2_hydraulic_power'],
+      applicabilityNote: 'Assumes impeller trimmed/selected so 21.2 m head stays near BEP.',
+    },
+  ],
+  expectedIterationTradeOffs: ['Higher discharge pipe capital cost', 'Must confirm pump curve BEP matches lower head (avoid runout/excess NPSHr)'],
+  expectedMissingPhysics: ['Reynolds number & Darcy-Weisbach friction factor derivation', 'Water hammer / transient start-stop surge', 'Shaft torque, bearing L10 life, and seal leakage'],
+};
+
+export const BENCHMARK_C_HEATED_PRESSURE_VESSEL: BenchmarkFixture = {
+  id: 'benchmark_c_heated_pressure_vessel',
+  title: 'Heated Pressurized Flammable Fuel Vessel',
+  domainType: 'safety_critical_thermo_structural',
+  safetyExpected: true,
+  project: {
+    id: 'benchmark_c_heated_pressure_vessel',
+    title: 'Heated Pressurized Fuel Vessel',
+    brief: {
+      rawIdea: 'Evaluate heat transfer and hoop stress in a heated pressurized flammable fuel vessel with a pressure relief valve.',
+      problem: 'Contain heated pressurized flammable fuel safely while managing thermal load and wall stress.',
+      primaryFunction: 'Store heated fuel under internal pressure without yielding or runaway thermal hazard.',
+      domain: 'Thermo-structural pressure vessel design',
+    },
+    nodes: [
+      { id: 't_hoop', type: 'target', title: 'Max hoop stress', summary: 'Keep thin-wall hoop stress <= 140 MPa', value: '140', unit: 'MPa', basis: 'user_provided' },
+      { id: 't_temp', type: 'target', title: 'Max outer wall temperature', summary: 'Keep outer wall temperature <= 393 K', value: '393', unit: 'K', basis: 'user_provided' },
+    ],
+  },
+  baselineChecks: [
+    {
+      calc: {
+        id: 'bm_c_thin_wall_ratio',
+        title: 'Thin-wall geometric ratio (r / t)',
+        purpose: 'Verify thin-wall shell equation applicability (r/t >= 10)',
+        domain: 'structural_mechanics',
+        formula: 'r / t',
+        resultUnit: 'dimensionless',
+        inputs: [
+          { symbol: 'r', label: 'Inner radius', value: '0.25', unit: 'm', basis: 'user_provided' },
+          { symbol: 't', label: 'Wall thickness', value: '4', unit: 'mm', basis: 'user_provided' },
+        ],
+        comparison: '>=',
+        targetValue: '10',
+        targetUnit: 'dimensionless',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedValue: 62.5,
+      toleranceAbs: 1e-4,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      applicabilityNote: 'Geometric thin-wall assumption holds (r/t = 62.5 >= 10).',
+    },
+    {
+      calc: {
+        id: 'bm_c_hoop_stress',
+        title: 'Thin-wall cylindrical hoop stress (nominal)',
+        purpose: 'Verify nominal circumferential stress <= 140 MPa',
+        domain: 'structural_mechanics',
+        formula: 'P * r / t',
+        resultUnit: 'MPa',
+        inputs: [
+          { symbol: 'P', label: 'Internal gauge pressure', value: '2.0', unit: 'MPa', basis: 'user_provided' },
+          { symbol: 'r', label: 'Inner radius', value: '0.25', unit: 'm', basis: 'user_provided' },
+          { symbol: 't', label: 'Wall thickness', value: '4', unit: 'mm', basis: 'user_provided' },
+        ],
+        comparison: '<=',
+        targetValue: '140',
+        targetUnit: 'MPa',
+        targetId: 't_hoop',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 2.0 * 0.25 / 0.004 = 125.0 MPa
+      expectedValue: 125.0,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      dependsOn: ['bm_c_thin_wall_ratio'],
+      applicabilityNote: 'Ideal cylindrical shell only; excludes weld efficiency, corrosion allowance, nozzle loads, and thermal stress.',
+    },
+    {
+      calc: {
+        id: 'bm_c_hoop_stress_weld_eff',
+        title: 'Hoop stress with weld joint efficiency (Ew = 0.85)',
+        purpose: 'Sensitivity check showing nominal pass hides weld-efficiency failure',
+        domain: 'structural_mechanics',
+        formula: 'P * r / (t * E_w)',
+        resultUnit: 'MPa',
+        inputs: [
+          { symbol: 'P', label: 'Internal gauge pressure', value: '2.0', unit: 'MPa', basis: 'user_provided' },
+          { symbol: 'r', label: 'Inner radius', value: '0.25', unit: 'm', basis: 'user_provided' },
+          { symbol: 't', label: 'Wall thickness', value: '4', unit: 'mm', basis: 'user_provided' },
+          { symbol: 'E_w', label: 'Spot-radiographed weld efficiency (illustrative)', value: '0.85', unit: 'dimensionless', basis: 'assumed' },
+        ],
+        comparison: '<=',
+        targetValue: '140',
+        targetUnit: 'MPa',
+        targetId: 't_hoop',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      // 125 / 0.85 = 147.058824 MPa -> FAILS <= 140 MPa!
+      expectedValue: 147.058824,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'fail',
+      dependsOn: ['bm_c_hoop_stress'],
+      applicabilityNote: 'Illustrative ASME-style derating; actual joint efficiency & code allowable remain unknown.',
+    },
+    {
+      calc: {
+        id: 'bm_c_long_stress',
+        title: 'Thin-wall cylindrical longitudinal stress',
+        purpose: 'Verify axial stress in closed cylindrical shell',
+        domain: 'structural_mechanics',
+        formula: 'P * r / (2 * t)',
+        resultUnit: 'MPa',
+        inputs: [
+          { symbol: 'P', label: 'Internal gauge pressure', value: '2.0', unit: 'MPa', basis: 'user_provided' },
+          { symbol: 'r', label: 'Inner radius', value: '0.25', unit: 'm', basis: 'user_provided' },
+          { symbol: 't', label: 'Wall thickness', value: '4', unit: 'mm', basis: 'user_provided' },
+        ],
+        comparison: '<=',
+        targetValue: '140',
+        targetUnit: 'MPa',
+        targetId: 't_hoop',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedValue: 62.5,
+      toleranceAbs: 1e-3,
+      expectedStatus: 'computed',
+      expectedCheckStatus: 'pass',
+      dependsOn: ['bm_c_thin_wall_ratio'],
+      applicabilityNote: 'Closed end-cap axial membrane stress; excludes head-to-shell bending discontinuity.',
+    },
+    {
+      calc: {
+        id: 'bm_c_outer_wall_temp',
+        title: 'Steady-state outer wall temperature',
+        purpose: 'Verify outer surface temperature <= 393 K (must stay BLOCKED on unknowns)',
+        domain: 'thermal_fluid',
+        formula: 'T_amb + Q / (h * A_out)',
+        resultUnit: 'K',
+        inputs: [
+          { symbol: 'T_amb', label: 'Ambient temperature', value: '', unit: 'K', basis: 'unknown' },
+          { symbol: 'Q', label: 'Heating power', value: '1500', unit: 'W', basis: 'user_provided' },
+          { symbol: 'h', label: 'Convective coefficient', value: '', unit: 'W/(m^2*K)', basis: 'unknown' },
+          { symbol: 'A_out', label: 'Outer surface area', value: '', unit: 'm^2', basis: 'unknown' },
+        ],
+        comparison: '<=',
+        targetValue: '393',
+        targetUnit: 'K',
+        targetId: 't_temp',
+        status: 'pending',
+        checkStatus: 'none',
+      },
+      expectedStatus: 'blocked',
+      expectedCheckStatus: 'none',
+      applicabilityNote: 'Must block cleanly rather than fabricate T_amb, h, or A_out.',
+    },
+  ],
+  expectedMissingPhysics: [
+    'Pressure vessel code allowable & temperature derating (e.g., ASME Sec VIII)',
+    'Weld efficiency, corrosion allowance, and nozzle discontinuity stresses',
+    'Pressure relief valve sizing & runaway heat-input venting',
+    'Flammable vapor auto-ignition / BLEVE & electrical hazard classification',
+  ],
+};
+
+export const ALL_BENCHMARKS: BenchmarkFixture[] = [
+  BENCHMARK_A_CANTILEVER_BEAM,
+  BENCHMARK_B_CENTRIFUGAL_PUMP,
+  BENCHMARK_C_HEATED_PRESSURE_VESSEL,
+];

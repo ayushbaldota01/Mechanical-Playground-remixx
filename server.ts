@@ -51,6 +51,13 @@ import { verifyHandbookReference } from './server/referenceData.ts';
 import { auditCalculationsSanity, auditPhase1Report } from './server/qualityAudit.ts';
 import { classifyEngineeringDomain } from './server/domainRouter.ts';
 import { evaluatePhase2DecisionGate } from './server/decisionGate.ts';
+import {
+  buildStructuredSafetyHazardNodes,
+  computeEngineeringEvidenceFingerprint,
+  validateSafetyAssessmentOutcome,
+  type PriorSafetyRiskState,
+  type SafetyAssessmentValidationResult,
+} from './server/safetyAssessment.ts';
 import { evaluateAllCalculations } from './src/lib/calcEngine.ts';
 import type { Phase2Calculation } from './src/types/project.ts';
 
@@ -1017,6 +1024,13 @@ async function startServer() {
     res.flushHeaders();
 
     let callsUsed = 0;
+    const requestAbort = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded && !requestAbort.signal.aborted) {
+        requestAbort.abort(new Error('Client disconnected during Phase 2 request.'));
+      }
+    };
+    res.on('close', onClientClose);
     try {
       if (!process.env.GEMINI_API_KEY) {
         writeStreamEvent(res, {
@@ -1110,8 +1124,14 @@ async function startServer() {
       }
 
       const proposerRoleId = routing.proposerRoleId ?? 'engineering_analyst';
+      const requiredRoles = reuseExistingOnly
+        ? ['lead', 'reviewer']
+        : [proposerRoleId, 'lead', 'reviewer'];
+      if (routing.safety.triggered) {
+        requiredRoles.push('controls_safety');
+      }
       const ready = assertRolesReadyForRequest(
-        reuseExistingOnly ? ['lead', 'reviewer'] : [proposerRoleId, 'lead', 'reviewer']
+        requiredRoles as Array<'lead' | 'reviewer' | 'thermal_fluid' | 'structural_mechanics' | 'engineering_analyst' | 'controls_safety'>
       );
       if (!ready.ok) {
         writeStreamEvent(res, { type: 'error', error: ready.error });
@@ -1174,6 +1194,7 @@ Rules:
           input: analystCtx.text,
           schema: PHASE2_CALCS_SCHEMA,
           thinkingLevel: 'medium',
+          signal: requestAbort.signal,
           telemetryMeta: { role: proposerRoleId, endpoint: '/api/phase2/prove' },
         });
         if (proposed && Array.isArray(proposed.calculations)) {
@@ -1195,7 +1216,104 @@ Rules:
         evaluatedCalcs = evaluateAllCalculations(normalizedCalcs);
       }
 
-      // Lead synthesizes candidate GO / CHANGE / STOP strictly from code-computed results
+      // Controlled Controls & Safety specialist execution (ONLY when safety triggers fire).
+      // Runs after mathjs so the specialist sees actual calculations, targets, unknowns & sources.
+      let safetyAssessmentRaw: Record<string, unknown> | null | undefined = undefined;
+      let safetyAssessmentSkipped = false;
+      let safetyAssessmentError: string | null = null;
+      let safetyValidation: SafetyAssessmentValidationResult | null = null;
+      let safetyHazardNodes: ReturnType<typeof buildStructuredSafetyHazardNodes> = [];
+
+      if (routing.safety.triggered) {
+        if (callsUsed < RUN_MODEL_CALL_CAP) {
+          writeStreamEvent(res, {
+            type: 'progress',
+            role: 'controls_safety',
+            step: 'Assessing hazards, single-point failures, passive/active safeguards & safe states...',
+            callsUsed,
+            callCap: RUN_MODEL_CALL_CAP,
+          });
+          const safetyInstruction = loadRoleInstruction('controls_safety');
+          const safetyCtx = buildRoleContext({
+            roleKey: 'controls_safety',
+            projectId,
+            project: {
+              ...project,
+              calculations: evaluatedCalcs as unknown as Array<Record<string, unknown>>,
+            },
+            docIds,
+            cadMetadata,
+            systemInstruction: safetyInstruction,
+            extraTaskPrompt: `PHASE 2 SAFETY ASSESSMENT. Evaluate operational hazards, single-point failure modes, passive/inherent vs. active safeguards, safe-state behavior, and missing mandatory safety data/standards for this project.
+Rules:
+- Ground every claim in project state, mathjs outputs, or retrieved sources. Do not certify regulatory compliance or invent numeric limits.
+- Triggered safety terms: ${routing.safety.triggers.map((t) => t.term).join(', ')}.
+- Mark risks as severity "high" when unresolved fire, explosion, pressure rupture, thermal runaway, toxic leak, shock, or severe injury hazards lack verified quantitative controls or evidence.
+- List exact missing safety inputs (e.g., fuel flash point, relief setpoint, material allowable at temperature, applicable code) in dataNeeded[].
+- Return SPECIALIST_SCHEMA strictly.`,
+          });
+          const sBudget = await preflightTokenCheck({
+            systemInstruction: safetyInstruction,
+            input: safetyCtx.text,
+            tokenBudget: safetyCtx.truncationReport.tokenBudget,
+            charBudget: safetyCtx.truncationReport.charBudget,
+            criticalOverflow: safetyCtx.criticalOverflow,
+          });
+          if (!sBudget.ok) {
+            safetyAssessmentError = sBudget.error ?? 'Safety assessment context exceeded budget.';
+          } else {
+            dispatchedRoles.push('controls_safety');
+            callsUsed += 1;
+            try {
+              safetyAssessmentRaw = await callHeliumJson({
+                systemInstruction: safetyInstruction,
+                input: safetyCtx.text,
+                schema: SPECIALIST_SCHEMA,
+                thinkingLevel: 'medium',
+                signal: requestAbort.signal,
+                telemetryMeta: { role: 'controls_safety', endpoint: '/api/phase2/prove' },
+              });
+            } catch (sErr) {
+              const sDetails = extractErrorDetails(sErr);
+              safetyAssessmentError = sDetails.message;
+            }
+          }
+        } else {
+          safetyAssessmentSkipped = true;
+        }
+
+        safetyValidation = validateSafetyAssessmentOutcome({
+          raw: safetyAssessmentRaw,
+          skipped: safetyAssessmentSkipped,
+          error: safetyAssessmentError,
+        });
+        if (safetyValidation.valid) {
+          completedAssessments.push('controls_safety');
+          safetyHazardNodes = buildStructuredSafetyHazardNodes(safetyValidation.highRisks);
+        }
+      }
+
+      const nodesWithSafetyHazards =
+        safetyHazardNodes.length > 0
+          ? [...(Array.isArray(project.nodes) ? project.nodes : []), ...safetyHazardNodes]
+          : project.nodes;
+
+      const leadSpecialistNotes = [
+        ...(Array.isArray(project.specialistNotes) ? project.specialistNotes : []),
+        ...(safetyValidation?.note
+          ? [safetyValidation.note as unknown as Record<string, unknown>]
+          : []),
+      ];
+
+      const safetyLeadDirective = routing.safety.triggered
+        ? `\n- Safety assessment state: executionStatus="${safetyValidation?.executionStatus ?? 'pending'}", outcome="${safetyValidation?.outcome ?? 'pending'}", highRisks=${safetyValidation?.highRisks.length ?? 0}. Integrate this assessment honestly; NEVER waive unresolved high-severity safety risks or treat incomplete/failed safety assessments as safe.`
+        : '';
+
+      if (requestAbort.signal.aborted) {
+        return res.end();
+      }
+
+      // Lead synthesizes candidate GO / CHANGE / STOP strictly from code-computed results (+ safety assessment when triggered)
       writeStreamEvent(res, {
         type: 'progress',
         role: 'Lead',
@@ -1209,19 +1327,21 @@ Rules:
         projectId,
         project: {
           ...project,
+          nodes: nodesWithSafetyHazards,
           calculations: evaluatedCalcs as unknown as Array<Record<string, unknown>>,
+          ...(leadSpecialistNotes.length > 0 ? { specialistNotes: leadSpecialistNotes } : {}),
         },
         docIds,
         cadMetadata,
         systemInstruction: leadInstruction,
         mode: 'phase2_prove',
-        extraTaskPrompt: `PHASE 2 VERDICT. Evaluate ONLY the deterministic mathjs calculation outputs plus the project snapshot and retrieved sources.
+        extraTaskPrompt: `PHASE 2 VERDICT. Evaluate ONLY the deterministic mathjs calculation outputs plus the project snapshot, specialist safety assessment (if present), and retrieved sources.
 Rules:
 - Never re-do or alter computed numbers.
 - If any target check failed ("checkStatus": "fail"), verdict MUST be "CHANGE" or "STOP" — recommend changing the concept, NEVER relaxing the target.
 - If key calculations are "blocked" (unknown inputs) or "error", verdict should be "CHANGE" noting exact missing inputs/tests needed (never "GO" on uncomputed blockers).
 - Compare directly against the simplest existing solution.
-- Cite only real URLs/DOIs present in sources[].
+- Cite only real URLs/DOIs present in sources[].${safetyLeadDirective}
 Current failCount before this run: ${currentFailCount} / 3`,
       });
       const leadRequiredSections: ContextSectionKey[] = [];
@@ -1264,6 +1384,7 @@ Current failCount before this run: ${currentFailCount} / 3`,
         input: verdictCtx.text,
         schema: PHASE2_VERDICT_SCHEMA,
         thinkingLevel: 'medium',
+        signal: requestAbort.signal,
         telemetryMeta: { role: 'chief_engineer_verdict', endpoint: '/api/phase2/prove' },
       });
       completedAssessments.push('chief_engineer');
@@ -1306,6 +1427,8 @@ Current failCount before this run: ${currentFailCount} / 3`,
           projectId,
           project: {
             ...project,
+            // Pass only compact structured high-severity hazard constraints (NO persuasive specialist prose).
+            nodes: nodesWithSafetyHazards,
             calculations: evaluatedCalcs as unknown as Array<Record<string, unknown>>,
             verdict: candidateVerdictForReview,
           },
@@ -1314,7 +1437,7 @@ Current failCount before this run: ${currentFailCount} / 3`,
           systemInstruction: reviewerInstruction,
           mode: 'phase2_prove',
           extraTaskPrompt:
-            'Audit this Phase 2 prove package independently with NO chat history or persuasive agent narratives. Check units, provenance/basis tags (flag unknowns disguised as assumed), code-computed margins, citation support, and whether the candidate verdict respects "change the concept, not the target". You may reject the candidate verdict.',
+            'Audit this Phase 2 prove package independently with NO chat history or persuasive agent narratives. Check units, provenance/basis tags (flag unknowns disguised as assumed), code-computed margins, citation support, unresolved safety hazards, and whether the candidate verdict respects "change the concept, not the target". You may reject the candidate verdict.',
         });
         const revRequiredSections: ContextSectionKey[] = [];
         if (evaluatedCalcs.length > 0) revRequiredSections.push('calculations');
@@ -1357,6 +1480,7 @@ Current failCount before this run: ${currentFailCount} / 3`,
             input: p2RevCtx.text,
             schema: REVIEWER_SCHEMA,
             thinkingLevel: 'low',
+            signal: requestAbort.signal,
             telemetryMeta: { role: 'chief_reviewer_phase2', endpoint: '/api/phase2/prove' },
           });
         } catch (revErr) {
@@ -1380,6 +1504,53 @@ Current failCount before this run: ${currentFailCount} / 3`,
         }))
       );
 
+      const currentEvidenceFingerprint = computeEngineeringEvidenceFingerprint({
+        project,
+        calculations: evaluatedCalcs,
+        docIds,
+        cadMetadata,
+      });
+
+      const rawPriorSafety =
+        body.priorSafetyState && typeof body.priorSafetyState === 'object'
+          ? (body.priorSafetyState as Record<string, unknown>)
+          : null;
+      const verdictObj =
+        project.verdict && typeof project.verdict === 'object'
+          ? (project.verdict as Record<string, unknown>)
+          : null;
+      const priorGateObj =
+        verdictObj?.decisionGate && typeof verdictObj.decisionGate === 'object'
+          ? (verdictObj.decisionGate as Record<string, unknown>)
+          : null;
+      const priorGateSafety =
+        priorGateObj?.safety && typeof priorGateObj.safety === 'object'
+          ? (priorGateObj.safety as Record<string, unknown>)
+          : null;
+      const priorSafetyState: PriorSafetyRiskState | null = rawPriorSafety
+        ? {
+            unresolvedRiskCount:
+              typeof rawPriorSafety.unresolvedRiskCount === 'number' &&
+              Number.isFinite(rawPriorSafety.unresolvedRiskCount)
+                ? Math.max(0, Math.floor(rawPriorSafety.unresolvedRiskCount))
+                : 0,
+            ...(typeof rawPriorSafety.evidenceFingerprint === 'string' &&
+            rawPriorSafety.evidenceFingerprint.trim()
+              ? { evidenceFingerprint: rawPriorSafety.evidenceFingerprint.trim() }
+              : {}),
+          }
+        : priorGateSafety &&
+            typeof priorGateSafety.highRiskCount === 'number' &&
+            priorGateSafety.highRiskCount > 0
+          ? {
+              unresolvedRiskCount: Math.max(0, Math.floor(priorGateSafety.highRiskCount)),
+              ...(typeof priorGateSafety.evidenceFingerprint === 'string' &&
+              priorGateSafety.evidenceFingerprint.trim()
+                ? { evidenceFingerprint: priorGateSafety.evidenceFingerprint.trim() }
+                : {}),
+            }
+          : null;
+
       // Pure deterministic post-audit decision gate (cannot be bypassed by LLM prose)
       const gate = evaluatePhase2DecisionGate({
         candidateVerdict: candidateVerdictCode,
@@ -1388,6 +1559,15 @@ Current failCount before this run: ${currentFailCount} / 3`,
         reviewRaw: reviewResult,
         reviewerSkipped,
         reviewerError,
+        ...(routing.safety.triggered
+          ? {
+              safetyAssessmentRaw,
+              safetyAssessmentSkipped,
+              safetyAssessmentError,
+              currentEvidenceFingerprint,
+              priorSafetyState,
+            }
+          : {}),
         sanityIssues,
         routing,
         dispatchedRoles,
@@ -1450,14 +1630,36 @@ Current failCount before this run: ${currentFailCount} / 3`,
         failCount: gate.nextFailCount,
         needsStudentDecision: gate.needsStudentDecision,
         domainRouting: routing,
+        ...(routing.safety.triggered
+          ? {
+              safetyAssessment: {
+                triggered: true,
+                executionStatus: gate.record.safety.executionStatus,
+                outcome: gate.record.safety.assessmentOutcome,
+                highRiskCount: gate.record.safety.highRiskCount ?? 0,
+                requiredDataCount: gate.record.safety.requiredDataCount ?? 0,
+                evidenceFingerprint: currentEvidenceFingerprint,
+                resolutionStatus: gate.record.safety.resolutionStatus,
+                unresolvedRiskTitles: (safetyValidation?.highRisks ?? []).map((r) => r.risk),
+                note: safetyValidation?.note ?? null,
+                error: safetyAssessmentError,
+              },
+            }
+          : {}),
         callsUsed,
         callCap: RUN_MODEL_CALL_CAP,
       });
       res.end();
     } catch (err) {
-      const details = extractErrorDetails(err);
-      writeStreamEvent(res, { type: 'error', error: details.message });
-      res.end();
+      if (!res.writableEnded && !res.destroyed) {
+        const details = extractErrorDetails(err);
+        writeStreamEvent(res, { type: 'error', error: details.message });
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      res.off('close', onClientClose);
     }
   });
 
